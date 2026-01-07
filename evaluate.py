@@ -4,31 +4,78 @@ from torchvision import datasets, models, transforms
 from torch.utils.data import DataLoader
 import os
 import numpy as np
+import pandas as pd
+import time
 import matplotlib.pyplot as plt
 import seaborn as sns
 from sklearn.metrics import confusion_matrix, accuracy_score
-import time
-import pandas as pd
 
+# Modülleri içe aktar
 try:
     from data_install import download_data
-    # Custom modeli burada da tanımlamalıyız veya import etmeliyiz
-    # Basitlik olsun diye sınıfı buraya da ekliyoruz (veya train_custom'dan import edebilirsin)
-    from train_custom import CustomSteelNet
+
+
+    # Custom V1 sınıfı (Eğer train_custom.py varsa oradan, yoksa buraya kopyala)
+    # Hata almamak için sınıfları burada tekrar tanımlıyorum (Garanti olsun)
+
+    # V1 Mimarisi
+    class CustomSteelNet(nn.Module):
+        def __init__(self, num_classes=6):
+            super(CustomSteelNet, self).__init__()
+            self.features = nn.Sequential(
+                nn.Conv2d(3, 32, 3, 1, 1), nn.BatchNorm2d(32), nn.ReLU(), nn.MaxPool2d(2, 2),
+                nn.Conv2d(32, 64, 3, 1, 1), nn.BatchNorm2d(64), nn.ReLU(), nn.MaxPool2d(2, 2),
+                nn.Conv2d(64, 128, 3, 1, 1), nn.BatchNorm2d(128), nn.ReLU(), nn.MaxPool2d(2, 2),
+                nn.Conv2d(128, 256, 3, 1, 1), nn.BatchNorm2d(256), nn.ReLU(), nn.MaxPool2d(2, 2),
+            )
+            self.classifier = nn.Sequential(
+                nn.Flatten(), nn.Dropout(0.5), nn.Linear(256 * 14 * 14, 512),
+                nn.ReLU(), nn.Dropout(0.3), nn.Linear(512, num_classes)
+            )
+
+        def forward(self, x):
+            return self.classifier(self.features(x))
+
+
+    # V2 Mimarisi (SteelNet V2)
+    class CustomSteelNetV2(nn.Module):
+        def __init__(self, num_classes=6):
+            super(CustomSteelNetV2, self).__init__()
+
+            def conv_block(in_c, out_c):
+                return nn.Sequential(
+                    nn.Conv2d(in_c, out_c, 3, padding=1, bias=False),
+                    nn.BatchNorm2d(out_c), nn.LeakyReLU(0.1, inplace=True), nn.MaxPool2d(2)
+                )
+
+            self.block1 = conv_block(3, 32)
+            self.block2 = conv_block(32, 64)
+            self.block3 = conv_block(64, 128)
+            self.block4 = conv_block(128, 256)
+            self.block5 = conv_block(256, 512)
+            self.global_pool = nn.AdaptiveAvgPool2d((1, 1))
+            self.classifier = nn.Sequential(
+                nn.Flatten(), nn.Linear(512, 256), nn.LeakyReLU(0.1),
+                nn.Dropout(0.5), nn.Linear(256, num_classes)
+            )
+
+        def forward(self, x):
+            x = self.block5(self.block4(self.block3(self.block2(self.block1(x)))))
+            return self.classifier(self.global_pool(x))
+
 except ImportError:
-    print("⚠️ Gerekli dosyalar (data_install.py veya train_custom.py) bulunamadı!")
-    # Eğer import çalışmazsa sınıf tanımını buraya yapıştırabilirsin.
+    print("Gerekli modüller eksik!")
     exit()
 
 
-def evaluate_all():
+def evaluate_final():
     DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    IMG_SIZE = 224
-    BATCH_SIZE = 32
+    print(f"🚀 Final Değerlendirme Başlıyor... ({DEVICE})")
 
     # 1. TEST VERİSİ
     base_path = download_data()
     data_dir = os.path.join(base_path, "train", "images")
+    IMG_SIZE = 224
 
     test_transform = transforms.Compose([
         transforms.Resize((IMG_SIZE, IMG_SIZE)),
@@ -39,103 +86,101 @@ def evaluate_all():
     full_dataset = datasets.ImageFolder(data_dir, transform=test_transform)
     class_names = full_dataset.classes
 
-    # Split (Aynı Seed ile!)
+    # Aynı Split
     total_size = len(full_dataset)
     indices = list(range(total_size))
-    np.random.seed(42)  # Numpy seed
+    np.random.seed(42)
     np.random.shuffle(indices)
 
-    split_train = int(0.7 * total_size)
-    split_val = int(0.15 * total_size)
-    test_indices = indices[split_train + split_val:]
-
+    test_indices = indices[int(0.85 * total_size):]  # Son %15
     test_subset = torch.utils.data.Subset(full_dataset, test_indices)
-    test_loader = DataLoader(test_subset, batch_size=BATCH_SIZE, shuffle=False)
+    test_loader = DataLoader(test_subset, batch_size=1, shuffle=False)  # Batch 1 ile saf hız ölçümü
 
-    print(f"📊 Test Verisi: {len(test_subset)} resim")
+    print(f"📊 Test Görüntü Sayısı: {len(test_subset)}")
 
-    # --- MODELLERİ YÜKLE ---
-    models_dict = {}
+    # 2. MODELLERİ YÜKLE
+    models_list = []
 
-    # Model 1: ResNet Improved (Transfer Learning)
+    # A) ResNet
     if os.path.exists("model_Improved_Model.pth"):
-        print("1️⃣ ResNet (Improved) yükleniyor...")
-        resnet = models.resnet18(weights=None)
-        resnet.fc = nn.Linear(resnet.fc.in_features, len(class_names))
-        resnet.load_state_dict(torch.load("model_Improved_Model.pth"))
-        resnet = resnet.to(DEVICE)
-        resnet.eval()
-        models_dict["ResNet (Transfer)"] = resnet
-    else:
-        print("⚠️ model_Improved_Model.pth bulunamadı!")
+        m = models.resnet18(weights=None)
+        m.fc = nn.Linear(m.fc.in_features, len(class_names))
+        m.load_state_dict(torch.load("model_Improved_Model.pth"))
+        models_list.append(("ResNet (Transfer)", m))
 
-    # Model 2: Custom CNN (From Scratch)
+    # B) Custom V1
     if os.path.exists("model_Custom_CNN.pth"):
-        print("2️⃣ Custom CNN (SteelNet) yükleniyor...")
-        custom = CustomSteelNet(num_classes=len(class_names))
-        custom.load_state_dict(torch.load("model_Custom_CNN.pth"))
-        custom = custom.to(DEVICE)
-        custom.eval()
-        models_dict["Custom CNN (Scratch)"] = custom
-    else:
-        print("⚠️ model_Custom_CNN.pth bulunamadı!")
+        m = CustomSteelNet(len(class_names))
+        m.load_state_dict(torch.load("model_Custom_CNN.pth"))
+        models_list.append(("Custom V1 (Basic)", m))
 
-    if not models_dict:
-        print("❌ Test edilecek model bulunamadı!")
-        return
+    # C) Custom V2 (YENİ)
+    if os.path.exists("model_Custom_CNN_V2.pth"):
+        m = CustomSteelNetV2(len(class_names))
+        m.load_state_dict(torch.load("model_Custom_CNN_V2.pth"))
+        models_list.append(("SteelNet V2 (Advanced)", m))
 
-    # --- KARŞILAŞTIRMA DÖNGÜSÜ ---
+    # 3. TEST DÖNGÜSÜ
     results = []
 
-    for model_name, model in models_dict.items():
-        all_preds = []
-        all_labels = []
+    for name, model in models_list:
+        model = model.to(DEVICE)
+        model.eval()
+
+        preds = []
+        true_labels = []
         times = []
+
+        # Isınma turları (GPU wake-up)
+        dummy = torch.randn(1, 3, 224, 224).to(DEVICE)
+        for _ in range(10): _ = model(dummy)
 
         with torch.no_grad():
             for inputs, labels in test_loader:
                 inputs = inputs.to(DEVICE)
-                labels = labels.to(DEVICE)
 
+                # Süre Başlat (Senkronize et ki GPU gecikmesi dahil olmasın)
+                if torch.cuda.is_available(): torch.cuda.synchronize()
                 start = time.time()
+
                 outputs = model(inputs)
-                _, preds = torch.max(outputs, 1)
+                _, p = torch.max(outputs, 1)
+
+                if torch.cuda.is_available(): torch.cuda.synchronize()
                 end = time.time()
 
-                times.append((end - start) / inputs.size(0))
-                all_preds.extend(preds.cpu().numpy())
-                all_labels.extend(labels.cpu().numpy())
+                times.append((end - start) * 1000)  # ms cinsinden
+                preds.extend(p.cpu().numpy())
+                true_labels.extend(labels.numpy())
 
-        acc = accuracy_score(all_labels, all_preds) * 100
-        avg_time = np.mean(times) * 1000  # ms cinsinden
+        acc = accuracy_score(true_labels, preds) * 100
+        avg_time = np.mean(times)
+        fps = 1000 / avg_time
 
-        print(f"\n🔹 {model_name} Sonuçları:")
-        print(f"   Accuracy: %{acc:.2f}")
-        print(f"   Inference Time: {avg_time:.2f} ms")
+        print(f"🔹 {name:20s} | Acc: %{acc:.2f} | Time: {avg_time:.2f} ms | FPS: {fps:.0f}")
 
         results.append({
-            "Model": model_name,
+            "Model": name,
             "Accuracy (%)": acc,
-            "Time (ms)": avg_time
+            "Time (ms)": avg_time,
+            "FPS": fps
         })
 
-        # Sadece ResNet için veya en iyi model için Confusion Matrix çizelim
-        if "ResNet" in model_name:
-            cm = confusion_matrix(all_labels, all_preds)
+        # SteelNet V2'nin Confusion Matrix'ini kaydet (Rapora bunu koyalım, havalı durur)
+        if "V2" in name:
+            cm = confusion_matrix(true_labels, preds)
             plt.figure(figsize=(8, 6))
-            sns.heatmap(cm, annot=True, fmt='d', cmap='Greens', xticklabels=class_names, yticklabels=class_names)
-            plt.title(f'Confusion Matrix - {model_name}')
+            sns.heatmap(cm, annot=True, fmt='d', cmap='Oranges', xticklabels=class_names, yticklabels=class_names)
+            plt.title(f'Confusion Matrix - {name}')
             plt.tight_layout()
-            plt.savefig(f"cm_{model_name.replace(' ', '_')}.png")
+            plt.savefig("cm_SteelNet_V2.png")
 
-    # --- SONUÇ TABLOSU ---
+    # CSV Kaydet
     df = pd.DataFrame(results)
-    print("\n🏆 FİNAL KARŞILAŞTIRMA TABLOSU")
+    df.to_csv("final_report_table.csv", index=False)
+    print("\n🏆 TÜM SONUÇLAR KAYDEDİLDİ (final_report_table.csv)")
     print(df)
-
-    # Tabloyu kaydet
-    df.to_csv("model_comparison_results.csv", index=False)
 
 
 if __name__ == "__main__":
-    evaluate_all()
+    evaluate_final()
